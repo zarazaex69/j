@@ -57,26 +57,35 @@ func (s *Session) Messages() <-chan Message {
 	out := make(chan Message, 32)
 	go func() {
 		defer close(out)
-		for stanza := range s.Conn.Stanzas() {
-			if !strings.Contains(stanza, "type='groupchat'") && !strings.Contains(stanza, `type="groupchat"`) &&
-				!strings.Contains(stanza, "type='chat'") && !strings.Contains(stanza, `type="chat"`) {
-				continue
+		stanzaCh := s.Conn.Stanzas()
+		for {
+			select {
+			case stanza, ok := <-stanzaCh:
+				if !ok {
+					return
+				}
+				if !strings.Contains(stanza, "type='groupchat'") && !strings.Contains(stanza, `type="groupchat"`) &&
+					!strings.Contains(stanza, "type='chat'") && !strings.Contains(stanza, `type="chat"`) {
+					continue
+				}
+				body := extractTagText(stanza, "body")
+				if body == "" {
+					continue
+				}
+				from := extractAttrAny(stanza, "from")
+				// from = room@conference.host/nick
+				nick := from
+				if i := strings.LastIndex(from, "/"); i != -1 {
+					nick = from[i+1:]
+				}
+				// skip our own echo
+				if nick == s.Conn.Nick() {
+					continue
+				}
+				out <- Message{From: nick, Body: body}
+			case <-s.closed:
+				return
 			}
-			body := extractTagText(stanza, "body")
-			if body == "" {
-				continue
-			}
-			from := extractAttrAny(stanza, "from")
-			// from = room@conference.host/nick
-			nick := from
-			if i := strings.LastIndex(from, "/"); i != -1 {
-				nick = from[i+1:]
-			}
-			// skip our own echo
-			if nick == s.Conn.Nick() {
-				continue
-			}
-			out <- Message{From: nick, Body: body}
 		}
 	}()
 	return out
@@ -139,6 +148,9 @@ type Session struct {
 	jingleSID  string
 	initiator  string
 	httpClient *http.Client
+
+	closed    chan struct{}
+	closeOnce sync.Once
 }
 
 // BridgeMessage is the type returned by the Bridge() channel — see internal/colibri.Message.
@@ -469,6 +481,8 @@ func (s *Session) LowerHand() error {
 }
 
 func (s *Session) Close() error {
+	s.closeOnce.Do(func() { close(s.closed) })
+
 	s.bridgeMu.Lock()
 	if s.bridge != nil {
 		_ = s.bridge.Close()
@@ -543,6 +557,7 @@ func JoinMUC(ctx context.Context, cfg Config) (*Session, error) {
 		Conn:       conn,
 		room:       cfg.Room,
 		httpClient: httpClient,
+		closed:     make(chan struct{}),
 	}, nil
 }
 
@@ -600,6 +615,7 @@ func Join(ctx context.Context, cfg Config) (*Session, error) {
 		jingleSID:   parsed.SID,
 		initiator:   parsed.Initiator,
 		httpClient:  httpClient,
+		closed:      make(chan struct{}),
 	}
 
 	return sess, nil
