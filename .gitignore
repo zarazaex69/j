@@ -241,3 +241,6 @@ go.work.sum
 # Editor/IDE
 # .idea/
 # .vscode/
+
+tmp/
+AGENTS.md

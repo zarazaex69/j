@@ -1,6 +1,6 @@
-module github.com/zarazaex69/j
+module github.com/txix-open/j
 
-go 1.24.0
+go 1.27
 
 require (
 	github.com/coder/websocket v1.8.14

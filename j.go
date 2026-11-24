@@ -12,10 +12,10 @@ import (
 	"time"
 
 	"github.com/pion/webrtc/v4"
-	"github.com/zarazaex69/j/internal/colibri"
-	"github.com/zarazaex69/j/internal/jingle"
-	"github.com/zarazaex69/j/internal/peer"
-	"github.com/zarazaex69/j/internal/xmpp"
+	"github.com/txix-open/j/internal/colibri"
+	"github.com/txix-open/j/internal/jingle"
+	"github.com/txix-open/j/internal/peer"
+	"github.com/txix-open/j/internal/xmpp"
 )
 
 type Config struct {
