@@ -81,7 +81,7 @@ func newTestConn(mt *mockTransport) *Conn {
 		mucDomain:  "conference.test.example.com",
 		xmppDomain: "test.example.com",
 		nick:       "testnick",
-		occupants:  make(map[string]struct{}),
+		occupants:  make(map[string]string),
 		stanzas:    make(chan string, 64),
 		jingles:    make(chan string, 8),
 		closed:     make(chan struct{}),

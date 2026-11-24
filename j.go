@@ -393,10 +393,10 @@ func (s *Session) OnReinitiate(ctx context.Context, cb func(stanza string)) {
 	}()
 }
 
-// Endpoints returns the list of other participants currently in the MUC room
-// (their MUC nicks — typically first 8 chars of UUID). "focus" and self excluded.
+// Endpoints returns the map (participant id -> participant displayed name) of other participants currently in the MUC room
+// (their MUC ids — typically first 8 chars of UUID). "focus" and self excluded.
 // Useful for client-id-style unicast routing via BridgeSendRaw.
-func (s *Session) Endpoints() []string {
+func (s *Session) Endpoints() map[string]string {
 	return s.Conn.Occupants()
 }
 

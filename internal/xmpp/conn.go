@@ -9,6 +9,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"sort"
@@ -63,7 +64,7 @@ type Conn struct {
 	lastJngMu  sync.Mutex
 	lastJng    string
 	occMu      sync.Mutex
-	occupants  map[string]struct{} // MUC nick → present (excluding self and "focus")
+	occupants  map[string]string // MUC id → displayed nick (excluding self and "focus")
 	stanzas    chan string
 	jingles    chan string
 	closed     chan struct{}
@@ -178,7 +179,7 @@ func Dial(
 		mucDomain:  cfg.mucDomain,
 		xmppDomain: cfg.xmppDomain,
 		debug:      debug,
-		occupants:  make(map[string]struct{}),
+		occupants:  make(map[string]string),
 		stanzas:    make(chan string, 64),
 		jingles:    make(chan string, 8),
 		closed:     make(chan struct{}),
@@ -598,8 +599,8 @@ func (c *Conn) trackPresence(msg string) {
 	if slash < 0 {
 		return
 	}
-	nick := from[slash+1:]
-	if nick == "" || nick == "focus" || nick == c.nick {
+	occupantId := from[slash+1:]
+	if occupantId == "" || occupantId == "focus" || occupantId == c.nick {
 		return
 	}
 	// also skip if not from our MUC room
@@ -610,22 +611,20 @@ func (c *Conn) trackPresence(msg string) {
 	c.occMu.Lock()
 	defer c.occMu.Unlock()
 	if strings.Contains(msg, `type='unavailable'`) || strings.Contains(msg, `type="unavailable"`) {
-		delete(c.occupants, nick)
+		delete(c.occupants, occupantId)
 	} else {
-		c.occupants[nick] = struct{}{}
+		nick := extractNick(msg)
+		c.occupants[occupantId] = nick
 	}
 }
 
-// Occupants returns the list of MUC nicks (other participants) currently in the room.
+// Occupants returns the map of MUC ids -> displayed names of occupants (other participants) currently in the room.
 // "focus" and self are excluded. Order is unspecified.
-func (c *Conn) Occupants() []string {
+func (c *Conn) Occupants() map[string]string {
 	c.occMu.Lock()
 	defer c.occMu.Unlock()
-	out := make([]string, 0, len(c.occupants))
-	for n := range c.occupants {
-		out = append(out, n)
-	}
-	return out
+
+	return maps.Clone(c.occupants)
 }
 
 func (c *Conn) handleDiscoQuery(msg string) {
@@ -1353,7 +1352,7 @@ func dialBOSH(
 		xmppDomain: cfg.xmppDomain,
 		debug:      debug,
 		bosh:       true,
-		occupants:  make(map[string]struct{}),
+		occupants:  make(map[string]string),
 		stanzas:    make(chan string, 64),
 		jingles:    make(chan string, 8),
 		closed:     make(chan struct{}),
