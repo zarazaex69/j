@@ -1,6 +1,10 @@
 package xmpp
 
-import "testing"
+import (
+	"fmt"
+	"testing"
+	"time"
+)
 
 // realPresenceExample is a presence stanza captured from a live Jitsi server
 // (Prosody: single-quoted attributes, UTF-8 displayed name, e2ee/caps children).
@@ -75,6 +79,107 @@ func TestExtractNick(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := extractNick(tt.msg); got != tt.want {
 				t.Errorf("extractNick() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// realKickExample is a kick stanza captured from a live Jitsi server
+// (Prosody: our own unavailable presence, muc#user status 307, kick reason).
+const realKickExample = `<presence type='unavailable' xmlns='jabber:client'
+    to='e168f7b7-9724-4a85-9821-4d50d087dc7b@meet.txix.ru/ox6NNasXGw-V'
+    from='drivingdeadlinesexperimentweekly@conference.meet.txix.ru/e168f7b7'>
+    <occupant-id id='eCK9YEdgHpOcP8Pi8JIxEyZt2/tZ24ltCbEXUmoNUCI=' xmlns='urn:xmpp:occupant-id:0' />
+    <x xmlns='http://jabber.org/protocol/muc#user'>
+        <status code='307' />
+        <item jid='e168f7b7-9724-4a85-9821-4d50d087dc7b@meet.txix.ru/ox6NNasXGw-V' role='none'
+            affiliation='none'>
+            <actor nick='58b7a825' />
+            <reason>You have been kicked.</reason>
+        </item>
+        <status code='110' />
+    </x>
+</presence>`
+
+func TestIsKickMessage(t *testing.T) {
+	tests := []struct {
+		name string
+		msg  string
+		want bool
+	}{
+		{
+			name: "real kick stanza",
+			msg:  realKickExample,
+			want: true,
+		},
+		{
+			name: "ban status code",
+			msg:  `<presence type="unavailable" xmlns="jabber:client"><x xmlns="http://jabber.org/protocol/muc#user"><status code="321" /><item role="none" affiliation="none" /></x></presence>`,
+			want: true,
+		},
+		{
+			name: "normal leave echo has no status codes",
+			msg:  `<presence type="unavailable" xmlns="jabber:client" from="room@conference.test/n1"><x xmlns="http://jabber.org/protocol/muc#user"><item jid="room@conference.test/n1" role="none" affiliation="none" /></x></presence>`,
+			want: false,
+		},
+		{
+			name: "join status codes are not a kick",
+			msg:  `<presence xmlns="jabber:client" from="room@conference.test/n1"><x xmlns="http://jabber.org/protocol/muc#user"><status code="110" /><item role="participant" /></x></presence>`,
+			want: false,
+		},
+		{
+			name: "no muc user x element",
+			msg:  `<presence type="unavailable" xmlns="jabber:client" from="room@conference.test/n1" />`,
+			want: false,
+		},
+		{
+			name: "malformed xml",
+			msg:  `<presence type="unavailable" xmlns="jabber:client"><x xmlns="http://jabber.org/protocol/muc#user"><status code="307" />`,
+			want: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := isKickMessage(tt.msg); got != tt.want {
+				t.Errorf("isKickMessage() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestIsKickedFlagViaReadLoop checks the wiring: the flag is set only when
+// our OWN presence goes unavailable with a kick status code.
+func TestIsKickedFlagViaReadLoop(t *testing.T) {
+	const ownJID = "testroom@conference.test.example.com/testnick"
+
+	tests := []struct {
+		name   string
+		from   string
+		status string // "" = no status elements
+		want   bool
+	}{
+		{name: "own kick", from: ownJID, status: `<status code='307' />`, want: true},
+		{name: "own ban", from: ownJID, status: `<status code='321' />`, want: true},
+		{name: "own normal leave", from: ownJID, status: "", want: false},
+		{name: "other occupant kicked", from: "testroom@conference.test.example.com/othernick", status: `<status code='307' />`, want: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mt := newMockTransport()
+			c := newTestConn(mt)
+			c.stanzas = make(chan string, 512)
+			go c.readLoop()
+			defer c.Close()
+
+			mt.inject(fmt.Sprintf(
+				`<presence type='unavailable' xmlns='jabber:client' from='%s'><x xmlns='http://jabber.org/protocol/muc#user'>%s<item role='none' affiliation='none' /></x></presence>`,
+				tt.from, tt.status))
+			time.Sleep(200 * time.Millisecond)
+
+			if got := c.IsKicked(); got != tt.want {
+				t.Errorf("IsKicked() = %v, want %v", got, tt.want)
 			}
 		})
 	}

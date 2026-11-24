@@ -20,3 +20,28 @@ func extractNick(msg string) string {
 	}
 	return strings.TrimSpace(p.Nick.Value)
 }
+
+// isKickMessage reports whether a MUC presence stanza carries a kick (307)
+// or ban (321) status code in its muc#user item.
+func isKickMessage(msg string) bool {
+	type presence struct {
+		X struct {
+			Status []struct {
+				Code string `xml:"code,attr"`
+			} `xml:"status"`
+		} `xml:"x"`
+	}
+
+	var p presence
+	if err := xml.Unmarshal([]byte(msg), &p); err != nil {
+		return false
+	}
+
+	for _, st := range p.X.Status {
+		if st.Code == "307" || st.Code == "321" {
+			return true
+		}
+	}
+
+	return false
+}

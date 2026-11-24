@@ -400,6 +400,12 @@ func (s *Session) Endpoints() map[string]string {
 	return s.Conn.Occupants()
 }
 
+// IsKicked reports whether this session was kicked or banned from the room.
+// Once true, it stays true for the lifetime of the session.
+func (s *Session) IsKicked() bool {
+	return s.Conn.IsKicked()
+}
+
 // Rejoin leaves the MUC and rejoins immediately WITHOUT waiting for
 // session-initiate. Use WaitJingleReinitiate after Rejoin to wait for
 // Jicofo to send a new session-initiate when another participant arrives.

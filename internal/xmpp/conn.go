@@ -65,6 +65,7 @@ type Conn struct {
 	lastJng    string
 	occMu      sync.Mutex
 	occupants  map[string]string // MUC id → displayed nick (excluding self and "focus")
+	isKicked   atomic.Bool       // set once a kick/ban presence for our own JID is seen
 	stanzas    chan string
 	jingles    chan string
 	closed     chan struct{}
@@ -545,6 +546,10 @@ func (c *Conn) readLoop() {
 		if strings.HasPrefix(msg, "<presence") || strings.HasPrefix(msg, "<presence ") {
 			c.trackPresence(msg)
 			if c.isOwnPresenceUnavailable(msg) {
+				if isKickMessage(msg) {
+					c.isKicked.Store(true)
+				}
+
 				c.waitMu.Lock()
 				if w := c.leaveWaiter; w != nil {
 					c.leaveWaiter = nil
@@ -625,6 +630,12 @@ func (c *Conn) Occupants() map[string]string {
 	defer c.occMu.Unlock()
 
 	return maps.Clone(c.occupants)
+}
+
+// IsKicked reports whether we were kicked (307) or banned (321) from the room.
+// Once true, it stays true for the lifetime of the connection.
+func (c *Conn) IsKicked() bool {
+	return c.isKicked.Load()
 }
 
 func (c *Conn) handleDiscoQuery(msg string) {
