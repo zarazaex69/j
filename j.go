@@ -47,8 +47,9 @@ type ServerAuthInfo struct {
 
 // Message is an incoming groupchat message.
 type Message struct {
-	From string // nickname of sender (resource part of JID)
-	Body string
+	From    string // nickname of sender (resource part of JID)
+	Body    string
+	Delayed bool // XEP-0059/XEP-0287: досланная история, а не живое сообщение
 }
 
 // Messages returns a channel that delivers incoming groupchat messages.
@@ -82,7 +83,11 @@ func (s *Session) Messages() <-chan Message {
 				if nick == s.Conn.Nick() {
 					continue
 				}
-				out <- Message{From: nick, Body: body}
+
+				delayed := strings.Contains(stanza, "urn:xmpp:delay") || // XEP-0059 <delay/>
+					strings.Contains(stanza, "urn:xmpp:forward:0") // XEP-0287 <forwarded> (другие конфигурации серверов)
+
+				out <- Message{From: nick, Body: body, Delayed: delayed}
 			case <-s.closed:
 				return
 			}
