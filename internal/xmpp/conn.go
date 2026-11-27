@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -19,6 +20,10 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+)
+
+var (
+	ErrConnectionClosed = errors.New("connection closed")
 )
 
 // transport abstracts the underlying XMPP framing connection (WebSocket or BOSH).
@@ -569,11 +574,11 @@ func (c *Conn) readLoop() {
 
 		// Ack any incoming IQ type="set" that is NOT session-initiate (handled below)
 		// and NOT disco#info (handled above). This covers source-add, source-remove, etc.
-		if isIQSet(msg) && !isSessionInitiate(msg) {
+		if isIQSet(msg) && !IsSessionInitiate(msg) {
 			c.ackIQ(msg)
 		}
 
-		if isSessionInitiate(msg) {
+		if IsSessionInitiate(msg) {
 			c.ackIQ(msg) // XMPP requires IQ result for incoming IQ set
 			c.lastJngMu.Lock()
 			c.lastJng = msg
@@ -651,10 +656,6 @@ func (c *Conn) handleDiscoQuery(msg string) {
 
 func isDiscoInfoGet(msg string) bool {
 	return strings.Contains(msg, "disco#info") && extractXMLAttr(msg, "type") == "get"
-}
-
-func isSessionInitiate(msg string) bool {
-	return strings.Contains(msg, "jingle") && strings.Contains(msg, "session-initiate")
 }
 
 func discoFeatureXML() string {
@@ -906,7 +907,7 @@ func (c *Conn) WaitJingle(ctx context.Context) (string, error) {
 		case <-ctx.Done():
 			return "", ctx.Err()
 		case <-c.closed:
-			return "", fmt.Errorf("connection closed")
+			return "", ErrConnectionClosed
 		}
 	}
 }

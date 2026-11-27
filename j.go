@@ -2,6 +2,7 @@ package j
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -16,6 +17,11 @@ import (
 	"github.com/txix-open/j/internal/jingle"
 	"github.com/txix-open/j/internal/peer"
 	"github.com/txix-open/j/internal/xmpp"
+)
+
+var (
+	ErrNotSessionInitiate   = errors.New("stanza is not a jingle session-initiate")
+	ErrXmppConnectionClosed = errors.New("xmpp connection closed")
 )
 
 type Config struct {
@@ -133,25 +139,32 @@ func unescapeXML(s string) string {
 }
 
 type Session struct {
-	JID         string
-	RoomJID     string
+	JID        string
+	RoomJID    string
+	ICEServers []ICEServer
+	ServerAuth ServerAuthInfo
+	Conn       *xmpp.Conn
+
+	// locker для нижележащей группы полей. Все поля из этой группы инициализируются при получении новой jingle stanza session initiate
+	// Порядок локов: сначала bridgeMu, потом jingleMu. НЕ наоборот
+	jingleMu    sync.Mutex
 	SDP         string // remote SDP offer
-	ICEServers  []ICEServer
 	Candidates  []jingle.Candidate
 	DataChannel *jingle.DataChannel
 	AudioSSRC   []jingle.Source
 	VideoSSRC   []jingle.Source
 	ColibriWS   string // bridge WebSocket URL — use for sending EndpointMessage to other participants
-	ServerAuth  ServerAuthInfo
-	Conn        *xmpp.Conn
+	jingleSID   string
+	initiator   string
 
-	bridge     colibri.Bridge
-	bridgeMu   sync.Mutex
-	sctpDC     *webrtc.DataChannel
-	sctpReady  chan struct{}
+	// locker для нижележащей группы полей. Все поля связаны с bridge.
+	// Порядок локов: сначала bridgeMu, потом jingleMu. НЕ наоборот
+	bridgeMu  sync.Mutex
+	bridge    colibri.Bridge
+	sctpDC    *webrtc.DataChannel
+	sctpReady chan struct{}
+
 	room       string
-	jingleSID  string
-	initiator  string
 	httpClient *http.Client
 
 	closed    chan struct{}
@@ -168,7 +181,12 @@ func (s *Session) RequestVideo(ctx context.Context, maxHeight int) error {
 	if err := s.OpenBridge(ctx); err != nil {
 		return err
 	}
-	return s.bridge.SendJSON(map[string]any{
+
+	s.bridgeMu.Lock()
+	bridge := s.bridge
+	s.bridgeMu.Unlock()
+
+	return bridge.SendJSON(map[string]any{
 		"colibriClass":       "ReceiverVideoConstraints",
 		"lastN":              -1,
 		"defaultConstraints": map[string]any{"maxHeight": maxHeight},
@@ -185,8 +203,13 @@ func (s *Session) OpenBridge(ctx context.Context) error {
 	if s.bridge != nil {
 		return nil
 	}
-	if s.ColibriWS != "" {
-		br, err := colibri.Dial(ctx, s.ColibriWS, s.httpClient)
+
+	s.jingleMu.Lock()
+	colibriWs := s.ColibriWS
+	s.jingleMu.Unlock()
+
+	if colibriWs != "" {
+		br, err := colibri.Dial(ctx, colibriWs, s.httpClient)
 		if err != nil {
 			return err
 		}
@@ -245,6 +268,13 @@ func (s *Session) WaitBridgeSCTP(ctx context.Context) error {
 
 	select {
 	case <-ready:
+		s.bridgeMu.Lock()
+		currentDC := s.sctpDC
+		s.bridgeMu.Unlock()
+
+		if currentDC != dc {
+			return fmt.Errorf("bridge changed while waiting")
+		}
 	case <-ctx.Done():
 		return ctx.Err()
 	}
@@ -392,7 +422,15 @@ func (s *Session) Negotiator() *peer.Negotiator {
 //	    if _, err := sess.WaitJingleReinitiate(ctx); err != nil { return }
 //	}
 func (s *Session) WaitJingleReinitiate(ctx context.Context) (string, error) {
-	return s.Conn.WaitJingle(ctx)
+	ji, err := s.Conn.WaitJingle(ctx)
+	if errors.Is(err, xmpp.ErrConnectionClosed) {
+		return "", ErrXmppConnectionClosed
+	}
+	if err != nil {
+		return "", err
+	}
+
+	return ji, nil
 }
 
 // OnReinitiate is the asynchronous version of WaitJingleReinitiate.
@@ -450,6 +488,38 @@ func (s *Session) Rejoin(ctx context.Context, nick string) error {
 	return s.Conn.JoinMUC(ctx, s.room, nick)
 }
 
+// ApplyInitiateJingle applies a new session-initiate stanza to the session:
+// refreshes SDP, candidates, SSRCs, colibri-ws URL and session sid (as Join
+// does at startup) and resets the bridge so OpenBridge dials the new bridge.
+// Use it in JoinMUC sessions (first session-initiate) and on bridge switches.
+func (s *Session) ApplyInitiateJingle(stanza string) error {
+	if !xmpp.IsSessionInitiate(stanza) {
+		return ErrNotSessionInitiate
+	}
+
+	parsed := jingle.Parse(stanza)
+
+	s.jingleMu.Lock()
+	s.SDP = parsed.SDP
+	s.Candidates = parsed.Candidates
+	s.DataChannel = parsed.DataChannel
+	s.AudioSSRC = parsed.AudioSources
+	s.VideoSSRC = parsed.VideoSources
+	s.ColibriWS = parsed.ColibriWS
+	s.jingleSID = parsed.SID
+	s.initiator = parsed.Initiator
+	s.jingleMu.Unlock()
+
+	s.bridgeMu.Lock()
+	if s.bridge != nil {
+		_ = s.bridge.Close()
+	}
+	s.bridge, s.sctpDC, s.sctpReady = nil, nil, nil
+	s.bridgeMu.Unlock()
+
+	return nil
+}
+
 // LowLevel returns the underlying XMPP connection so callers can issue raw XMPP/Jingle stanzas.
 func (s *Session) LowLevel() *xmpp.Conn { return s.Conn }
 
@@ -470,7 +540,12 @@ func (s *Session) IceConfig() webrtc.Configuration {
 }
 
 func (s *Session) Accept(sdp string) error {
-	return s.Conn.SendSessionAccept(s.jingleSID, s.initiator, s.RoomJID, sdp)
+	s.jingleMu.Lock()
+	jingleSID := s.jingleSID
+	initator := s.initiator
+	s.jingleMu.Unlock()
+
+	return s.Conn.SendSessionAccept(jingleSID, initator, s.RoomJID, sdp)
 }
 
 func (s *Session) Chat(msg string) error {
@@ -602,25 +677,21 @@ func Join(ctx context.Context, cfg Config) (*Session, error) {
 		return nil, fmt.Errorf("wait jingle: %w", err)
 	}
 
-	parsed := jingle.Parse(ji)
-
 	sess := &Session{
-		JID:         conn.JID(),
-		RoomJID:     fmt.Sprintf("%s@%s", cfg.Room, conn.MUCDomain()),
-		SDP:         parsed.SDP,
-		ICEServers:  convertICE(services),
-		Candidates:  parsed.Candidates,
-		DataChannel: parsed.DataChannel,
-		AudioSSRC:   parsed.AudioSources,
-		VideoSSRC:   parsed.VideoSources,
-		ColibriWS:   parsed.ColibriWS,
-		ServerAuth:  serverAuth,
-		Conn:        conn,
-		room:        cfg.Room,
-		jingleSID:   parsed.SID,
-		initiator:   parsed.Initiator,
-		httpClient:  httpClient,
-		closed:      make(chan struct{}),
+		JID:        conn.JID(),
+		RoomJID:    fmt.Sprintf("%s@%s", cfg.Room, conn.MUCDomain()),
+		ICEServers: convertICE(services),
+		ServerAuth: serverAuth,
+		Conn:       conn,
+		room:       cfg.Room,
+		httpClient: httpClient,
+		closed:     make(chan struct{}),
+	}
+
+	err = sess.ApplyInitiateJingle(ji)
+	if err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("apply initiate jingle: %w", err)
 	}
 
 	return sess, nil

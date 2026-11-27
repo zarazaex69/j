@@ -45,3 +45,8 @@ func isKickMessage(msg string) bool {
 
 	return false
 }
+
+// IsSessionInitiate reports whether msg is a jingle session initiate stanza
+func IsSessionInitiate(msg string) bool {
+	return strings.Contains(msg, "jingle") && strings.Contains(msg, "session-initiate")
+}
