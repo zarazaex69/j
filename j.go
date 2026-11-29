@@ -93,7 +93,11 @@ func (s *Session) Messages() <-chan Message {
 				delayed := strings.Contains(stanza, "urn:xmpp:delay") || // XEP-0059 <delay/>
 					strings.Contains(stanza, "urn:xmpp:forward:0") // XEP-0287 <forwarded> (другие конфигурации серверов)
 
-				out <- Message{From: nick, Body: body, Delayed: delayed}
+				select {
+				case out <- Message{From: nick, Body: body, Delayed: delayed}:
+				case <-s.closed:
+					return
+				}
 			case <-s.closed:
 				return
 			}
