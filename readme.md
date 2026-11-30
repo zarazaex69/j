@@ -33,7 +33,7 @@ No hardcoded addresses/rooms — everything is user-supplied.
   - **SCTP datachannel** (legacy, used by older Jitsi deployments) — pion DataChannel to JVB
   - Both share the same `colibri.Bridge` interface — broadcast/unicast `EndpointMessage`, **raw bytes** via base64
 - Groupchat, raise/lower hand, leave
-- Low-level XMPP API (`Send(rawXML)`, `SendJingle`, `NextID`, `LastJingleStanza`)
+- Low-level XMPP API (`Send(rawXML)`, `SendJingle`, `NextID`, `LastBridgeJingleStanza`)
 - `-insecure` flag to skip TLS verification (handy for self-signed certs in testing)
 - CLI with 6 modes for testing and benchmarking
 
@@ -301,6 +301,15 @@ for {
 
 CLI `-media` does this automatically.
 
+### P2P jingle stanzas
+
+In rooms with real Jitsi clients, other participants' P2P `session-initiate`
+stanzas also arrive in the MUC. `j` acks them but ignores them: only the
+Jicofo session (marked with `<bridge-session xmlns="http://jitsi.org/protocol/focus">`)
+drives the Jingle flow — `WaitBridgeJingle`, `WaitJingleReinitiate`,
+`LastBridgeJingleStanza`, `ApplyInitiateJingle`. P2P stanzas remain visible
+via `Session.Messages()`.
+
 ### Late tracks: source-add
 
 If you add a track **after** session-accept:
@@ -320,7 +329,7 @@ xc := sess.LowLevel()                // *xmpp.Conn
 xc.Send(`<message …>…</message>`)    // any stanza with xmlns="jabber:client"
 xc.SendJingle(to, "transport-info", sid, initiator, innerXML)
 id := xc.NextID()                    // monotonic id for IQ
-stanza := xc.LastJingleStanza()      // raw <iq><jingle action="session-initiate"…/></iq>
+stanza := xc.LastBridgeJingleStanza() // last Jicofo (bridge) session-initiate <iq>
 ```
 
 ## CLI

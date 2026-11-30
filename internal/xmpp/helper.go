@@ -50,3 +50,11 @@ func isKickMessage(msg string) bool {
 func IsSessionInitiate(msg string) bool {
 	return strings.Contains(msg, "jingle") && strings.Contains(msg, "session-initiate")
 }
+
+// IsBridgeJingle reports whether a jingle stanza belongs to the Jicofo (video
+// bridge) session rather than a P2P session-initiate sent by another
+// participant. Jicofo marks its session-initiate/transport-replace stanzas
+// with a <bridge-session xmlns="http://jitsi.org/protocol/focus"> element.
+func IsBridgeJingle(jingle string) bool {
+	return strings.Contains(jingle, "bridge-session")
+}

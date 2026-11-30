@@ -75,17 +75,17 @@ func (m *mockTransport) drain() []string {
 
 func newTestConn(mt *mockTransport) *Conn {
 	return &Conn{
-		tr:         mt,
-		host:       "test.example.com",
-		room:       "testroom",
-		mucDomain:  "conference.test.example.com",
-		xmppDomain: "test.example.com",
-		nick:       "testnick",
-		occupants:  make(map[string]string),
-		stanzas:    make(chan string, 64),
-		jingles:    make(chan string, 8),
-		closed:     make(chan struct{}),
-		iqWaiters:  make(map[string]chan string),
+		tr:            mt,
+		host:          "test.example.com",
+		room:          "testroom",
+		mucDomain:     "conference.test.example.com",
+		xmppDomain:    "test.example.com",
+		nick:          "testnick",
+		occupants:     make(map[string]string),
+		stanzas:       make(chan string, 64),
+		bridgeJingles: make(chan string, 8),
+		closed:        make(chan struct{}),
+		iqWaiters:     make(map[string]chan string),
 	}
 }
 
@@ -174,14 +174,22 @@ func TestAckIQ_SessionInitiate(t *testing.T) {
 	go c.readLoop()
 	defer c.Close()
 
-	// Inject a session-initiate IQ
-	mt.inject(`<iq from="room@conference.test.example.com/focus" id="si_123" type="set" xmlns="jabber:client"><jingle xmlns="urn:xmpp:jingle:1" action="session-initiate" sid="abc"><content name="audio"/></jingle></iq>`)
+	// Inject a Jicofo (bridge) session-initiate IQ
+	stanza := `<iq from="room@conference.test.example.com/focus" id="si_123" type="set" xmlns="jabber:client"><jingle xmlns="urn:xmpp:jingle:1" action="session-initiate" sid="abc"><bridge-session xmlns="http://jitsi.org/protocol/focus" id="bs_1"/><content name="audio"/></jingle></iq>`
+	mt.inject(stanza)
 
-	// Wait for jingle to arrive
+	// Wait for the bridge jingle to arrive
 	select {
-	case <-c.jingles:
+	case got := <-c.bridgeJingles:
+		if got != stanza {
+			t.Fatalf("bridge jingle = %q, want the injected stanza", got)
+		}
 	case <-time.After(time.Second):
-		t.Fatal("timeout waiting for jingle")
+		t.Fatal("timeout waiting for bridge jingle")
+	}
+
+	if got := c.LastBridgeJingleStanza(); got != stanza {
+		t.Errorf("LastBridgeJingleStanza() = %q, want the injected stanza", got)
 	}
 
 	// Check that IQ result was sent
@@ -195,6 +203,44 @@ func TestAckIQ_SessionInitiate(t *testing.T) {
 	}
 	if !found {
 		t.Errorf("expected IQ result for session-initiate, got: %v", sent)
+	}
+}
+
+// TestAckIQ_P2PSessionInitiate checks that a P2P session-initiate (from
+// another participant, no <bridge-session> element) is acked per XMPP but is
+// NOT delivered to the bridge jingle channel nor tracked as the last jingle.
+func TestAckIQ_P2PSessionInitiate(t *testing.T) {
+	mt := newMockTransport()
+	c := newTestConn(mt)
+	go c.readLoop()
+	defer c.Close()
+
+	mt.inject(`<iq from="room@conference.test.example.com/othernick" id="p2p_1" type="set" xmlns="jabber:client"><jingle xmlns="urn:xmpp:jingle:1" action="session-initiate" initiator="room@conference.test.example.com/othernick" sid="p2p"><content name="audio"/></jingle></iq>`)
+
+	// Give the read loop time to process the stanza.
+	time.Sleep(200 * time.Millisecond)
+
+	if got := c.LastBridgeJingleStanza(); got != "" {
+		t.Errorf("LastBridgeJingleStanza() = %q, want empty (P2P stanza must not be tracked)", got)
+	}
+
+	// IQ result must still be sent: XMPP requires an answer for an IQ set.
+	sent := mt.drain()
+	found := false
+	for _, s := range sent {
+		if strings.Contains(s, `id="p2p_1"`) && strings.Contains(s, `type="result"`) {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Errorf("expected IQ result for P2P session-initiate, got: %v", sent)
+	}
+
+	select {
+	case msg := <-c.bridgeJingles:
+		t.Fatalf("unexpected bridge jingle from P2P stanza: %s", msg)
+	case <-time.After(200 * time.Millisecond):
 	}
 }
 

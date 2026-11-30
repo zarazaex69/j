@@ -21,6 +21,7 @@ import (
 
 var (
 	ErrNotSessionInitiate   = errors.New("stanza is not a jingle session-initiate")
+	ErrNotBridgeJingle      = errors.New("stanza is not a Jicofo (bridge) jingle session-initiate")
 	ErrXmppConnectionClosed = errors.New("xmpp connection closed")
 )
 
@@ -409,13 +410,15 @@ func (s *Session) BridgeCanSend() bool {
 func (s *Session) Negotiator() *peer.Negotiator {
 	return &peer.Negotiator{
 		XMPP:         s.Conn,
-		JingleStanza: s.Conn.LastJingleStanza(),
+		JingleStanza: s.Conn.LastBridgeJingleStanza(),
 		RoomJID:      s.RoomJID,
 	}
 }
 
-// WaitJingleReinitiate blocks until Jicofo sends a NEW session-initiate (e.g. after
-// session-terminate with reason "moving" or "general-error"). Returns the raw stanza.
+// WaitJingleReinitiate blocks until Jicofo sends a NEW bridge session-initiate
+// (e.g. after session-terminate with reason "moving" or "general-error").
+// P2P session-initiate stanzas from other participants are ignored.
+// Returns the raw stanza.
 // Use this to drive a reconnect loop:
 //
 //	for {
@@ -426,7 +429,7 @@ func (s *Session) Negotiator() *peer.Negotiator {
 //	    if _, err := sess.WaitJingleReinitiate(ctx); err != nil { return }
 //	}
 func (s *Session) WaitJingleReinitiate(ctx context.Context) (string, error) {
-	ji, err := s.Conn.WaitJingle(ctx)
+	ji, err := s.Conn.WaitBridgeJingle(ctx)
 	if errors.Is(err, xmpp.ErrConnectionClosed) {
 		return "", ErrXmppConnectionClosed
 	}
@@ -438,12 +441,12 @@ func (s *Session) WaitJingleReinitiate(ctx context.Context) (string, error) {
 }
 
 // OnReinitiate is the asynchronous version of WaitJingleReinitiate.
-// Spawns a goroutine that calls cb(rawStanza) on each new session-initiate.
-// Stops when ctx is cancelled or the session is closed.
+// Spawns a goroutine that calls cb(rawStanza) on each new Jicofo (bridge)
+// session-initiate. Stops when ctx is cancelled or the session is closed.
 func (s *Session) OnReinitiate(ctx context.Context, cb func(stanza string)) {
 	go func() {
 		for {
-			stanza, err := s.Conn.WaitJingle(ctx)
+			stanza, err := s.Conn.WaitBridgeJingle(ctx)
 			if err != nil {
 				return
 			}
@@ -492,13 +495,17 @@ func (s *Session) Rejoin(ctx context.Context, nick string) error {
 	return s.Conn.JoinMUC(ctx, s.room, nick)
 }
 
-// ApplyInitiateJingle applies a new session-initiate stanza to the session:
-// refreshes SDP, candidates, SSRCs, colibri-ws URL and session sid (as Join
-// does at startup) and resets the bridge so OpenBridge dials the new bridge.
-// Use it in JoinMUC sessions (first session-initiate) and on bridge switches.
+// ApplyInitiateJingle applies a new Jicofo (bridge) session-initiate stanza to
+// the session: refreshes SDP, candidates, SSRCs, colibri-ws URL and session
+// sid (as Join does at startup) and resets the bridge so OpenBridge dials the
+// new bridge. Use it in JoinMUC sessions (first session-initiate) and on
+// bridge switches. P2P session-initiate stanzas are rejected.
 func (s *Session) ApplyInitiateJingle(stanza string) error {
 	if !xmpp.IsSessionInitiate(stanza) {
 		return ErrNotSessionInitiate
+	}
+	if !xmpp.IsBridgeJingle(stanza) {
+		return ErrNotBridgeJingle
 	}
 
 	parsed := jingle.Parse(stanza)
@@ -675,7 +682,7 @@ func Join(ctx context.Context, cfg Config) (*Session, error) {
 		return nil, fmt.Errorf("join muc: %w", err)
 	}
 
-	ji, err := conn.WaitJingle(ctx)
+	ji, err := conn.WaitBridgeJingle(ctx)
 	if err != nil {
 		_ = conn.Close()
 		return nil, fmt.Errorf("wait jingle: %w", err)

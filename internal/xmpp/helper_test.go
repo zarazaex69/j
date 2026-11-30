@@ -148,6 +148,50 @@ func TestIsKickMessage(t *testing.T) {
 	}
 }
 
+// realBridgeInitiateExample is a Jicofo session-initiate as captured from a
+// live Jitsi server: the <bridge-session> element (namespace
+// http://jitsi.org/protocol/focus) marks the video-bridge Jingle session.
+const realBridgeInitiateExample = `<iq from='jicofo@focus.meet.txix.ru/1' id='inv_1' to='room@conference.meet.txix.ru/nick1' type='set' xmlns='jabber:client'><jingle action='session-initiate' initiator='jicofo@focus.meet.txix.ru/1' sid='1700000000000' xmlns='urn:xmpp:jingle:1'><bridge-session id='bs-42' region='eu' xmlns='http://jitsi.org/protocol/focus'/><content creators='initiator' name='audio' senders='both'><description xmlns='urn:xmpp:jingle:apps:sdp:0' media='audio'><sdp>v=0
+o=jitsi-meet 1 1 IN IP4 0.0.0.0
+</sdp></description></content></jingle></iq>`
+
+func TestIsBridgeJingle(t *testing.T) {
+	tests := []struct {
+		name string
+		msg  string
+		want bool
+	}{
+		{
+			name: "jicofo session-initiate",
+			msg:  realBridgeInitiateExample,
+			want: true,
+		},
+		{
+			name: "prefixed namespace binding",
+			msg:  `<jingle xmlns="urn:xmpp:jingle:1" action="session-initiate"><bs:bridge-session id="1" xmlns:bs="http://jitsi.org/protocol/focus"/></jingle>`,
+			want: true,
+		},
+		{
+			name: "p2p session-initiate has no bridge-session",
+			msg:  `<iq from="room@conference.test/n1" type="set"><jingle xmlns="urn:xmpp:jingle:1" action="session-initiate" initiator="room@conference.test/n1" sid="p2p"><content name="audio"/></jingle></iq>`,
+			want: false,
+		},
+		{
+			name: "non-jingle stanza",
+			msg:  `<presence from="room@conference.test/n1" xmlns="jabber:client"/>`,
+			want: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := IsBridgeJingle(tt.msg); got != tt.want {
+				t.Errorf("IsBridgeJingle() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 // TestIsKickedFlagViaReadLoop checks the wiring: the flag is set only when
 // our OWN presence goes unavailable with a kick status code.
 func TestIsKickedFlagViaReadLoop(t *testing.T) {

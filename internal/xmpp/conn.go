@@ -52,29 +52,31 @@ func (t *wsTransport) Close() error {
 }
 
 type Conn struct {
-	tr         transport
-	host       string
-	room       string
-	mucDomain  string // e.g. "muc.meet1.arbitr.ru" or "conference.meet1.arbitr.ru"
-	xmppDomain string // XMPP virtualhost — usually equals host, but docker-jitsi-meet uses "meet.jitsi"
-	jid        string
-	nick       string
-	debug      bool
-	anonymous  bool
-	bosh       bool // true when using BOSH transport (no stream management)
-	focusInfo  FocusInfo
-	mu         sync.Mutex
-	ackH       atomic.Int64
-	idSeq      atomic.Int64
-	lastJngMu  sync.Mutex
-	lastJng    string
-	occMu      sync.Mutex
-	occupants  map[string]string // MUC id → displayed nick (excluding self and "focus")
-	isKicked   atomic.Bool       // set once a kick/ban presence for our own JID is seen
-	stanzas    chan string
-	jingles    chan string
-	closed     chan struct{}
-	closeOnce  sync.Once
+	tr              transport
+	host            string
+	room            string
+	mucDomain       string // e.g. "muc.meet1.arbitr.ru" or "conference.meet1.arbitr.ru"
+	xmppDomain      string // XMPP virtualhost — usually equals host, but docker-jitsi-meet uses "meet.jitsi"
+	jid             string
+	nick            string
+	debug           bool
+	anonymous       bool
+	bosh            bool // true when using BOSH transport (no stream management)
+	focusInfo       FocusInfo
+	mu              sync.Mutex
+	ackH            atomic.Int64
+	idSeq           atomic.Int64
+	lastBridgeJngMu sync.Mutex
+	lastBridgeJng   string // last received Jicofo (bridge) session-initiate
+	occMu           sync.Mutex
+	occupants       map[string]string // MUC id → displayed nick (excluding self and "focus")
+	isKicked        atomic.Bool       // set once a kick/ban presence for our own JID is seen
+	stanzas         chan string
+	// bridgeJingles delivers the Jicofo (bridge) session-initiate stanzas;
+	// P2P session-initiate from other participants is acked but not pushed.
+	bridgeJingles chan string
+	closed        chan struct{}
+	closeOnce     sync.Once
 
 	// waitMu protects the per-stanza waiter maps below.
 	waitMu sync.Mutex
@@ -179,17 +181,17 @@ func Dial(
 	ws.SetReadLimit(1 << 20)
 
 	c := &Conn{
-		tr:         &wsTransport{ws: ws},
-		host:       host,
-		room:       room,
-		mucDomain:  cfg.mucDomain,
-		xmppDomain: cfg.xmppDomain,
-		debug:      debug,
-		occupants:  make(map[string]string),
-		stanzas:    make(chan string, 64),
-		jingles:    make(chan string, 8),
-		closed:     make(chan struct{}),
-		iqWaiters:  make(map[string]chan string),
+		tr:            &wsTransport{ws: ws},
+		host:          host,
+		room:          room,
+		mucDomain:     cfg.mucDomain,
+		xmppDomain:    cfg.xmppDomain,
+		debug:         debug,
+		occupants:     make(map[string]string),
+		stanzas:       make(chan string, 64),
+		bridgeJingles: make(chan string, 8),
+		closed:        make(chan struct{}),
+		iqWaiters:     make(map[string]chan string),
 	}
 
 	if err := c.auth(ctx); err != nil {
@@ -580,12 +582,15 @@ func (c *Conn) readLoop() {
 
 		if IsSessionInitiate(msg) {
 			c.ackIQ(msg) // XMPP requires IQ result for incoming IQ set
-			c.lastJngMu.Lock()
-			c.lastJng = msg
-			c.lastJngMu.Unlock()
-			select {
-			case c.jingles <- msg:
-			default:
+
+			if IsBridgeJingle(msg) {
+				c.lastBridgeJngMu.Lock()
+				c.lastBridgeJng = msg
+				c.lastBridgeJngMu.Unlock()
+				select {
+				case c.bridgeJingles <- msg:
+				default:
+				}
 			}
 		}
 
@@ -899,10 +904,12 @@ func (c *Conn) SendRoomInfo(room string) error {
 	return c.send(iq)
 }
 
-func (c *Conn) WaitJingle(ctx context.Context) (string, error) {
+// WaitBridgeJingle blocks until the next Jicofo (bridge) session-initiate
+// arrives. P2P session-initiate stanzas from other participants are ignored.
+func (c *Conn) WaitBridgeJingle(ctx context.Context) (string, error) {
 	for {
 		select {
-		case msg := <-c.jingles:
+		case msg := <-c.bridgeJingles:
 			return msg, nil
 		case <-ctx.Done():
 			return "", ctx.Err()
@@ -912,11 +919,12 @@ func (c *Conn) WaitJingle(ctx context.Context) (string, error) {
 	}
 }
 
-// LastJingleStanza returns the most recently received Jingle session-initiate raw stanza.
-func (c *Conn) LastJingleStanza() string {
-	c.lastJngMu.Lock()
-	defer c.lastJngMu.Unlock()
-	return c.lastJng
+// LastBridgeJingleStanza returns the most recently received Jicofo (bridge)
+// session-initiate raw stanza. P2P session-initiate stanzas are not tracked.
+func (c *Conn) LastBridgeJingleStanza() string {
+	c.lastBridgeJngMu.Lock()
+	defer c.lastBridgeJngMu.Unlock()
+	return c.lastBridgeJng
 }
 
 func (c *Conn) SendSessionAccept(sid, initiator, roomJID, sdp string) error {
@@ -1357,18 +1365,18 @@ func dialBOSH(
 	}
 
 	c := &Conn{
-		tr:         bt,
-		host:       host,
-		room:       room,
-		mucDomain:  cfg.mucDomain,
-		xmppDomain: cfg.xmppDomain,
-		debug:      debug,
-		bosh:       true,
-		occupants:  make(map[string]string),
-		stanzas:    make(chan string, 64),
-		jingles:    make(chan string, 8),
-		closed:     make(chan struct{}),
-		iqWaiters:  make(map[string]chan string),
+		tr:            bt,
+		host:          host,
+		room:          room,
+		mucDomain:     cfg.mucDomain,
+		xmppDomain:    cfg.xmppDomain,
+		debug:         debug,
+		bosh:          true,
+		occupants:     make(map[string]string),
+		stanzas:       make(chan string, 64),
+		bridgeJingles: make(chan string, 8),
+		closed:        make(chan struct{}),
+		iqWaiters:     make(map[string]chan string),
 	}
 
 	if err := c.authBOSH(ctx, bt); err != nil {
