@@ -551,7 +551,8 @@ func (s *Session) OnJingleSources(ctx context.Context, cb func(ev JingleSourcesE
 	}()
 }
 
-// IsKicked reports whether this session was kicked or banned from the room.
+// IsKicked reports whether this session was kicked or banned from the
+// room, or the meeting was closed (the room was destroyed).
 // Once true, it stays true for the lifetime of the session.
 func (s *Session) IsKicked() bool {
 	return s.Conn.IsKicked()

@@ -72,7 +72,7 @@ type Conn struct {
 	lastBridgeJng   string // last received Jicofo (bridge) session-initiate
 	occMu           sync.Mutex
 	occupants       map[string]string // MUC id → displayed nick (excluding self and "focus")
-	isKicked        atomic.Bool       // set once a kick/ban presence for our own JID is seen
+	isKicked        atomic.Bool       // set once a kick/ban/room-destroy presence for our own JID is seen
 	stanzas         chan string
 	// bridgeJingles delivers the Jicofo (bridge) session-initiate stanzas;
 	// P2P session-initiate from other participants is acked but not pushed.
@@ -571,7 +571,7 @@ func (c *Conn) readLoop() {
 		if strings.HasPrefix(msg, "<presence") || strings.HasPrefix(msg, "<presence ") {
 			c.trackPresence(msg)
 			if c.isOwnPresenceUnavailable(msg) {
-				if isKickMessage(msg) {
+				if isKickMessage(msg) || isDestroyMessage(msg) {
 					c.isKicked.Store(true)
 				}
 
@@ -829,7 +829,8 @@ func (c *Conn) SSRCOwners() map[uint32]string {
 	return out
 }
 
-// IsKicked reports whether we were kicked (307) or banned (321) from the room.
+// IsKicked reports whether we were kicked (307) or banned (321) from the
+// room, or the meeting was closed (the room was destroyed).
 // Once true, it stays true for the lifetime of the connection.
 func (c *Conn) IsKicked() bool {
 	return c.isKicked.Load()

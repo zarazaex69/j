@@ -101,6 +101,71 @@ const realKickExample = `<presence type='unavailable' xmlns='jabber:client'
     </x>
 </presence>`
 
+// realMeetingCloseExample is a stanza captured from a live Jitsi server:
+// when the meeting is closed the MUC is destroyed and every occupant gets
+// our own unavailable presence with a muc#user <destroy> element. Note the
+// status code is 110, NOT 307 — the <destroy> element is the signal.
+const realMeetingCloseExample = `<presence type='unavailable' xmlns='jabber:client'
+    to='ccd8f4be-7b0f-4f78-afb6-42b934692360@meet.txix.ru/78QcSuIwlS2I'
+    from='roughsundaysdifferoften@conference.meet.txix.ru/ccd8f4be'>
+    <occupant-id id='W8eloPuPOIcUGdnRpe5dcumQrqPRhy2b7BaxUlUBeHI=' xmlns='urn:xmpp:occupant-id:0' />
+    <x xmlns='http://jabber.org/protocol/muc#user'>
+        <destroy>
+            <reason>The meeting has been terminated</reason>
+        </destroy>
+        <item role='none' affiliation='none'
+            jid='ccd8f4be-7b0f-4f78-afb6-42b934692360@meet.txix.ru/78QcSuIwlS2I' />
+        <status code='110' />
+    </x>
+</presence>`
+
+func TestIsDestroyMessage(t *testing.T) {
+	tests := []struct {
+		name string
+		msg  string
+		want bool
+	}{
+		{
+			name: "real meeting close stanza",
+			msg:  realMeetingCloseExample,
+			want: true,
+		},
+		{
+			name: "destroy without reason",
+			msg:  `<presence type="unavailable" xmlns="jabber:client"><x xmlns="http://jabber.org/protocol/muc#user"><destroy/><item role="none" affiliation="none" /></x></presence>`,
+			want: true,
+		},
+		{
+			name: "kick stanza has no destroy",
+			msg:  realKickExample,
+			want: false,
+		},
+		{
+			name: "normal leave echo has no destroy",
+			msg:  `<presence type="unavailable" xmlns="jabber:client" from="room@conference.test/n1"><x xmlns="http://jabber.org/protocol/muc#user"><item jid="room@conference.test/n1" role="none" affiliation="none" /></x></presence>`,
+			want: false,
+		},
+		{
+			name: "no muc user x element",
+			msg:  `<presence type="unavailable" xmlns="jabber:client" from="room@conference.test/n1" />`,
+			want: false,
+		},
+		{
+			name: "malformed xml",
+			msg:  `<presence type="unavailable" xmlns="jabber:client"><x xmlns="http://jabber.org/protocol/muc#user"><destroy>`,
+			want: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := isDestroyMessage(tt.msg); got != tt.want {
+				t.Errorf("isDestroyMessage() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestIsKickMessage(t *testing.T) {
 	tests := []struct {
 		name string
@@ -193,20 +258,23 @@ func TestIsBridgeJingle(t *testing.T) {
 }
 
 // TestIsKickedFlagViaReadLoop checks the wiring: the flag is set only when
-// our OWN presence goes unavailable with a kick status code.
+// our OWN presence goes unavailable with a kick/ban status code or a
+// <destroy> element (meeting closed).
 func TestIsKickedFlagViaReadLoop(t *testing.T) {
 	const ownJID = "testroom@conference.test.example.com/testnick"
 
 	tests := []struct {
-		name   string
-		from   string
-		status string // "" = no status elements
-		want   bool
+		name  string
+		from  string
+		inner string // raw elements inside the muc#user <x>, "" = none
+		want  bool
 	}{
-		{name: "own kick", from: ownJID, status: `<status code='307' />`, want: true},
-		{name: "own ban", from: ownJID, status: `<status code='321' />`, want: true},
-		{name: "own normal leave", from: ownJID, status: "", want: false},
-		{name: "other occupant kicked", from: "testroom@conference.test.example.com/othernick", status: `<status code='307' />`, want: false},
+		{name: "own kick", from: ownJID, inner: `<status code='307' />`, want: true},
+		{name: "own ban", from: ownJID, inner: `<status code='321' />`, want: true},
+		{name: "own meeting closed (destroy)", from: ownJID, inner: `<destroy><reason>The meeting has been terminated</reason></destroy><status code='110' />`, want: true},
+		{name: "own normal leave", from: ownJID, inner: "", want: false},
+		{name: "other occupant kicked", from: "testroom@conference.test.example.com/othernick", inner: `<status code='307' />`, want: false},
+		{name: "other occupant meeting closed (destroy)", from: "testroom@conference.test.example.com/othernick", inner: `<destroy/><status code='110' />`, want: false},
 	}
 
 	for _, tt := range tests {
@@ -219,7 +287,7 @@ func TestIsKickedFlagViaReadLoop(t *testing.T) {
 
 			mt.inject(fmt.Sprintf(
 				`<presence type='unavailable' xmlns='jabber:client' from='%s'><x xmlns='http://jabber.org/protocol/muc#user'>%s<item role='none' affiliation='none' /></x></presence>`,
-				tt.from, tt.status))
+				tt.from, tt.inner))
 			time.Sleep(200 * time.Millisecond)
 
 			if got := c.IsKicked(); got != tt.want {

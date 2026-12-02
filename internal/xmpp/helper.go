@@ -46,6 +46,25 @@ func isKickMessage(msg string) bool {
 	return false
 }
 
+// isDestroyMessage reports whether a MUC presence stanza carries a
+// <destroy> element in its muc#user item, i.e. the room was destroyed
+// (the meeting was closed). The <reason> text is irrelevant; the destroy
+// element may be present without it.
+func isDestroyMessage(msg string) bool {
+	type presence struct {
+		X struct {
+			Destroy *struct{} `xml:"destroy"`
+		} `xml:"x"`
+	}
+
+	var p presence
+	if err := xml.Unmarshal([]byte(msg), &p); err != nil {
+		return false
+	}
+
+	return p.X.Destroy != nil
+}
+
 // IsSessionInitiate reports whether msg is a jingle session initiate stanza
 func IsSessionInitiate(msg string) bool {
 	return strings.Contains(msg, "jingle") && strings.Contains(msg, "session-initiate")
