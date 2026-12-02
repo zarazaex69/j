@@ -202,6 +202,13 @@ func TestE2E_Jingle_Media(t *testing.T) {
 	select {
 	case tr := <-trackCh:
 		t.Logf("bot2 got track: kind=%s codec=%s ssrc=%d", tr.Kind(), tr.Codec().MimeType, tr.SSRC())
+		// Soft check (log, not fail): deployments without
+		// json-encoded-sources leave the sources map empty.
+		if ep := sess2.SSRCOwners()[tr.SSRC()]; ep != "" {
+			t.Logf("ssrc %d resolves to endpoint %q (%q)", tr.SSRC(), ep, sess2.Endpoints()[ep])
+		} else {
+			t.Logf("ssrc %d not in SSRCOwners (server without json-encoded-sources?)", tr.SSRC())
+		}
 		buf := make([]byte, 1500)
 		for i := 0; i < 10; i++ {
 			if _, _, err := tr.Read(buf); err != nil {

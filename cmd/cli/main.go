@@ -131,16 +131,18 @@ func runJingle(ctx context.Context, host, room, nick string, debug, insecure boo
 	defer func() { _ = sess.Close() }()
 
 	out := map[string]any{
-		"jid":          sess.JID,
-		"room_jid":     sess.RoomJID,
-		"colibri_ws":   sess.ColibriWS,
-		"sdp":          sess.SDP,
-		"ice_servers":  sess.ICEServers,
-		"candidates":   sess.Candidates,
-		"data_channel": sess.DataChannel,
-		"audio_ssrc":   sess.AudioSSRC,
-		"video_ssrc":   sess.VideoSSRC,
-		"server_auth":  sess.ServerAuth,
+		"jid":            sess.JID,
+		"room_jid":       sess.RoomJID,
+		"colibri_ws":     sess.ColibriWS,
+		"sdp":            sess.SDP,
+		"ice_servers":    sess.ICEServers,
+		"candidates":     sess.Candidates,
+		"data_channel":   sess.DataChannel,
+		"audio_ssrc":     sess.AudioSSRC,
+		"video_ssrc":     sess.VideoSSRC,
+		"jingle_sources": sess.JingleSources(),
+		"ssrc_owners":    sess.SSRCOwners(),
+		"server_auth":    sess.ServerAuth,
 	}
 
 	enc := json.NewEncoder(os.Stdout)

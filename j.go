@@ -462,6 +462,95 @@ func (s *Session) Endpoints() map[string]string {
 	return s.Conn.Occupants()
 }
 
+// JingleSource is a single RTP source announced in the jingle signalling
+// ("json-encoded-sources"). SSRC matches webrtc.TrackRemote.SSRC() — no
+// conversion needed at the call site. See JingleSources.
+type JingleSource struct {
+	SSRC webrtc.SSRC
+	Name string // "<endpoint-id>-a0" / "<endpoint-id>-v0"
+	Kind string // "audio" | "video"
+	MSID string
+}
+
+// JingleSourcesEvent is the parsed payload of one jingle source-add /
+// source-remove stanza, delivered to OnJingleSources callbacks.
+type JingleSourcesEvent struct {
+	Action  string // "source-add" | "source-remove"
+	Sources map[string][]JingleSource
+}
+
+// JingleSources returns a snapshot of the sources announced via jingle
+// signalling (session-initiate, source-add): endpoint id -> sources. The
+// endpoint id is the participant's MUC id — a key of Endpoints(). The JVB mix
+// streams ("jvb") are excluded; sources of participants who have left the
+// room are removed.
+func (s *Session) JingleSources() map[string][]JingleSource {
+	return convertJingleSources(s.Conn.Sources())
+}
+
+// SSRCOwners returns a snapshot of all announced sources as an
+// SSRC -> endpoint id map. The endpoint id is the participant's MUC id —
+// a key of Endpoints(); the caller combines the two maps to resolve a
+// display name.
+func (s *Session) SSRCOwners() map[webrtc.SSRC]string {
+	owners := s.Conn.SSRCOwners()
+	out := make(map[webrtc.SSRC]string, len(owners))
+	for ssrc, endpoint := range owners {
+		out[webrtc.SSRC(ssrc)] = endpoint
+	}
+	return out
+}
+
+// convertJingleSources lifts the internal uint32-keyed sources snapshot to
+// the public webrtc.SSRC-based type.
+func convertJingleSources(in map[string][]jingle.SourceInfo) map[string][]JingleSource {
+	out := make(map[string][]JingleSource, len(in))
+	for endpoint, list := range in {
+		sources := make([]JingleSource, len(list))
+		for i, src := range list {
+			sources[i] = JingleSource{
+				SSRC: webrtc.SSRC(src.SSRC),
+				Name: src.Name,
+				Kind: src.Kind,
+				MSID: src.MSID,
+			}
+		}
+		out[endpoint] = sources
+	}
+	return out
+}
+
+// OnJingleSources spawns a goroutine that calls cb with the parsed payload of
+// each jingle source-add / source-remove stanza of the current bridge
+// session. Use it to capture a participant's sources at announcement time —
+// before media arrives, and before a quick-leaving participant's sources are
+// removed from the JingleSources / SSRCOwners snapshots.
+//
+// Intended to be called once per session. cb runs in the library goroutine
+// and must not block: lagging events are dropped, not queued. The goroutine
+// stops when ctx is cancelled or the session is closed.
+func (s *Session) OnJingleSources(ctx context.Context, cb func(ev JingleSourcesEvent)) {
+	go func() {
+		events := s.Conn.SourceEvents()
+		connDone := s.Conn.Done()
+		for {
+			select {
+			case ev, ok := <-events:
+				if !ok {
+					return
+				}
+				cb(JingleSourcesEvent{Action: ev.Action, Sources: convertJingleSources(ev.Sources)})
+			case <-ctx.Done():
+				return
+			case <-s.closed:
+				return
+			case <-connDone:
+				return
+			}
+		}
+	}()
+}
+
 // IsKicked reports whether this session was kicked or banned from the room.
 // Once true, it stays true for the lifetime of the session.
 func (s *Session) IsKicked() bool {

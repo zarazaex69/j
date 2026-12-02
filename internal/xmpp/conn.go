@@ -13,6 +13,7 @@ import (
 	"maps"
 	"net/http"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -20,6 +21,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/txix-open/j/internal/jingle"
 )
 
 var (
@@ -75,8 +77,15 @@ type Conn struct {
 	// bridgeJingles delivers the Jicofo (bridge) session-initiate stanzas;
 	// P2P session-initiate from other participants is acked but not pushed.
 	bridgeJingles chan string
-	closed        chan struct{}
-	closeOnce     sync.Once
+	// sources holds the jingle-announced sources per endpoint id (participant
+	// MUC id). Guarded by occMu alongside occupants; mutated only in the
+	// read loop. The "jvb" JVB mix streams are excluded.
+	sources map[string][]jingle.SourceInfo
+	// sourceEvents delivers parsed jingle source-add / source-remove events of
+	// the current bridge session (consumed by j.Session.OnJingleSources).
+	sourceEvents chan jingle.SourceEvent
+	closed       chan struct{}
+	closeOnce    sync.Once
 
 	// waitMu protects the per-stanza waiter maps below.
 	waitMu sync.Mutex
@@ -190,6 +199,8 @@ func Dial(
 		occupants:     make(map[string]string),
 		stanzas:       make(chan string, 64),
 		bridgeJingles: make(chan string, 8),
+		sources:       make(map[string][]jingle.SourceInfo),
+		sourceEvents:  make(chan jingle.SourceEvent, 16),
 		closed:        make(chan struct{}),
 		iqWaiters:     make(map[string]chan string),
 	}
@@ -372,6 +383,13 @@ func (c *Conn) NextID() string {
 
 // Stanzas returns the channel of incoming non-management XMPP stanzas.
 func (c *Conn) Stanzas() <-chan string { return c.stanzas }
+
+// SourceEvents returns the channel of parsed jingle source-add / source-remove
+// events of the current bridge session.
+func (c *Conn) SourceEvents() <-chan jingle.SourceEvent { return c.sourceEvents }
+
+// Done reports when the underlying connection is closed.
+func (c *Conn) Done() <-chan struct{} { return c.closed }
 
 // keepaliveLoop periodically pokes the XMPP websocket with a stream
 // management <r/> request and verifies that Prosody answers with an
@@ -577,6 +595,7 @@ func (c *Conn) readLoop() {
 		// Ack any incoming IQ type="set" that is NOT session-initiate (handled below)
 		// and NOT disco#info (handled above). This covers source-add, source-remove, etc.
 		if isIQSet(msg) && !IsSessionInitiate(msg) {
+			c.trackSourceChange(msg)
 			c.ackIQ(msg)
 		}
 
@@ -587,6 +606,7 @@ func (c *Conn) readLoop() {
 				c.lastBridgeJngMu.Lock()
 				c.lastBridgeJng = msg
 				c.lastBridgeJngMu.Unlock()
+				c.applyInitiateSources(msg)
 				select {
 				case c.bridgeJingles <- msg:
 				default:
@@ -627,10 +647,146 @@ func (c *Conn) trackPresence(msg string) {
 	defer c.occMu.Unlock()
 	if strings.Contains(msg, `type='unavailable'`) || strings.Contains(msg, `type="unavailable"`) {
 		delete(c.occupants, occupantId)
+		delete(c.sources, occupantId)
 	} else {
 		nick := extractNick(msg)
 		c.occupants[occupantId] = nick
 	}
+}
+
+// mixStreamEndpoint is the "jvb" key Jicofo uses for the JVB mix streams;
+// they are not MUC participants and are excluded from the sources map.
+const mixStreamEndpoint = "jvb"
+
+// trackSourceChange merges an incoming jingle source-add / source-remove
+// stanza into the sources map and pushes a SourceEvent. Only stanzas of the
+// current bridge session (matching sid) are processed: P2P source-adds and
+// stanzas from stale sessions are ignored. Stanzas without <json-message>
+// carry no sources and produce no event.
+func (c *Conn) trackSourceChange(msg string) {
+	action := extractXMLAttr(msg, "action")
+	if action != "source-add" && action != "source-remove" {
+		return
+	}
+	sid := extractXMLAttr(msg, "sid")
+	if sid == "" || sid != c.lastBridgeSID() {
+		return
+	}
+	sources, err := jingle.ParseJSONSources(msg)
+	if err != nil {
+		if c.debug {
+			fmt.Fprintf(os.Stderr, "[xmpp] parse %s: %v\n", action, err)
+		}
+		return
+	}
+	dropMixStreams(sources)
+	if len(sources) == 0 {
+		return
+	}
+
+	c.occMu.Lock()
+	if action == "source-add" {
+		for endpoint, list := range sources {
+			c.sources[endpoint] = mergeSources(c.sources[endpoint], list)
+		}
+	} else {
+		for endpoint, list := range sources {
+			remaining := filterSources(c.sources[endpoint], list)
+			if len(remaining) == 0 {
+				delete(c.sources, endpoint)
+			} else {
+				c.sources[endpoint] = remaining
+			}
+		}
+	}
+	c.occMu.Unlock()
+
+	select {
+	case c.sourceEvents <- jingle.SourceEvent{Action: action, Sources: sources}:
+	default:
+		if c.debug {
+			fmt.Fprintf(os.Stderr, "[xmpp] dropping %s event: sourceEvents full\n", action)
+		}
+	}
+}
+
+// applyInitiateSources merges the sources announced in a Jicofo (bridge)
+// session-initiate into the sources map. No SourceEvent is delivered: the map
+// is visible through the snapshot accessors, and bridge switches are already
+// surfaced via WaitBridgeJingle / OnReinitiate.
+func (c *Conn) applyInitiateSources(stanza string) {
+	sources, err := jingle.ParseJSONSources(stanza)
+	if err != nil {
+		if c.debug {
+			fmt.Fprintf(os.Stderr, "[xmpp] parse session-initiate sources: %v\n", err)
+		}
+		return
+	}
+	dropMixStreams(sources)
+	if len(sources) == 0 {
+		return
+	}
+
+	c.occMu.Lock()
+	for endpoint, list := range sources {
+		c.sources[endpoint] = mergeSources(c.sources[endpoint], list)
+	}
+	c.occMu.Unlock()
+}
+
+// lastBridgeSID returns the sid of the last received Jicofo (bridge)
+// session-initiate; empty before the first one.
+func (c *Conn) lastBridgeSID() string {
+	c.lastBridgeJngMu.Lock()
+	defer c.lastBridgeJngMu.Unlock()
+	return extractXMLAttr(c.lastBridgeJng, "sid")
+}
+
+// dropMixStreams removes the JVB mix streams ("jvb" key) from a parsed
+// sources map: they are not MUC participants.
+func dropMixStreams(sources map[string][]jingle.SourceInfo) {
+	delete(sources, mixStreamEndpoint)
+}
+
+// mergeSources appends new to prev, skipping duplicate SSRCs.
+func mergeSources(prev, new []jingle.SourceInfo) []jingle.SourceInfo {
+	known := make(map[uint32]struct{}, len(prev))
+	for _, s := range prev {
+		known[s.SSRC] = struct{}{}
+	}
+
+	out := make([]jingle.SourceInfo, len(prev), len(prev)+len(new))
+	copy(out, prev)
+
+	for _, s := range new {
+		if _, dup := known[s.SSRC]; dup {
+			continue
+		}
+		known[s.SSRC] = struct{}{}
+		out = append(out, s)
+	}
+
+	return out
+}
+
+// filterSources removes every source whose SSRC is listed in drop from prev.
+func filterSources(prev, drop []jingle.SourceInfo) []jingle.SourceInfo {
+	skip := make(map[uint32]struct{}, len(drop))
+	for _, s := range drop {
+		skip[s.SSRC] = struct{}{}
+	}
+
+	out := make([]jingle.SourceInfo, 0, len(prev))
+	for _, s := range prev {
+		_, ok := skip[s.SSRC]
+		if ok {
+			continue
+		}
+
+		out = append(out, s)
+	}
+
+	return out
 }
 
 // Occupants returns the map of MUC ids -> displayed names of occupants (other participants) currently in the room.
@@ -640,6 +796,37 @@ func (c *Conn) Occupants() map[string]string {
 	defer c.occMu.Unlock()
 
 	return maps.Clone(c.occupants)
+}
+
+// Sources returns a snapshot of the jingle-announced sources:
+// endpoint id (participant MUC id) -> sources. The JVB mix streams ("jvb")
+// are excluded; sources of participants who have left the room are gone.
+func (c *Conn) Sources() map[string][]jingle.SourceInfo {
+	c.occMu.Lock()
+	defer c.occMu.Unlock()
+
+	out := make(map[string][]jingle.SourceInfo, len(c.sources))
+	for endpoint, list := range c.sources {
+		out[endpoint] = slices.Clone(list)
+	}
+
+	return out
+}
+
+// SSRCOwners returns a snapshot of all announced sources as an
+// SSRC -> endpoint id (participant MUC id) map.
+func (c *Conn) SSRCOwners() map[uint32]string {
+	c.occMu.Lock()
+	defer c.occMu.Unlock()
+
+	out := make(map[uint32]string)
+	for endpoint, list := range c.sources {
+		for _, s := range list {
+			out[s.SSRC] = endpoint
+		}
+	}
+
+	return out
 }
 
 // IsKicked reports whether we were kicked (307) or banned (321) from the room.
@@ -1375,6 +1562,8 @@ func dialBOSH(
 		occupants:     make(map[string]string),
 		stanzas:       make(chan string, 64),
 		bridgeJingles: make(chan string, 8),
+		sources:       make(map[string][]jingle.SourceInfo),
+		sourceEvents:  make(chan jingle.SourceEvent, 16),
 		closed:        make(chan struct{}),
 		iqWaiters:     make(map[string]chan string),
 	}

@@ -28,6 +28,7 @@ No hardcoded addresses/rooms — everything is user-supplied.
 - **Receiving video**: `RequestVideo(ctx, maxHeight)` — sends `ReceiverVideoConstraints` via bridge channel (without this JVB will NOT forward video!)
 - **Plan B detection**: `Negotiator.Accept` detects Plan B offers, `peer.IsPlanBError(err)` for handling
 - `source-add` / `source-remove` / `transport-info` / `session-terminate` helpers
+- **Track labelling: SSRC → participant** — `JingleSources()` / `SSRCOwners()` / `OnJingleSources` from jingle `json-encoded-sources`
 - **Bridge channel with two transports** (selected automatically based on what server offers):
   - **colibri-ws** (modern, default for new deployments) — WebSocket to JVB
   - **SCTP datachannel** (legacy, used by older Jitsi deployments) — pion DataChannel to JVB
@@ -321,6 +322,31 @@ neg.SendSourceAddFromSDP(sdp)      // → <jingle action="source-add"> to Jicofo
 ```
 
 If the track is added **before** Accept — it's included in session-accept SDP automatically, source-add is not needed (otherwise Jicofo returns `SSRC is already used`).
+
+### Track labelling: SSRC → participant
+
+Other participants' sources arrive in jingle signalling: `source-add` (and
+`session-initiate`) stanzas carry a `<json-message>` with
+`{"sources": {"<MUC id>": [...]}}` (the `json-encoded-sources` extension; on
+installations without it the map stays empty). The library parses it and keeps
+a live map:
+
+```go
+// endpoint id -> sources (simulcast: several SSRCs per participant)
+sources := sess.JingleSources()
+
+// SSRC -> endpoint id — direct lookup inside OnTrack
+if ep := sess.SSRCOwners()[tr.SSRC()]; ep != "" {
+    name := sess.Endpoints()[ep]
+}
+```
+
+- Endpoint id is the participant's MUC id — a key of `Endpoints()`.
+- JVB mix streams (the `"jvb"` key) are NOT in the map — they are not participants.
+- A participant leaving the room removes their sources from the map.
+- `sess.OnJingleSources(ctx, cb)` — callback with the **parsed** payload of each
+  source-add / source-remove stanza. Use it for transient participants (joined,
+  spoke, left before the next polling of the snapshots).
 
 ### Low-level XMPP
 
